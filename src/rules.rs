@@ -1,0 +1,361 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::anchor;
+use crate::error::{EdmError, Result};
+use crate::git;
+use crate::markdown::{has_windows_drive_prefix, is_external_or_anchor_link, parse_markdown};
+use crate::model::{CheckReport, Diagnostic, RuleId, ScanMode, Severity};
+use crate::walker::{to_posix_string, walk_workspace};
+
+pub struct CheckOptions {
+    pub root: PathBuf,
+    pub mode: Option<ScanMode>,
+    pub strict: bool,
+    pub ignore_patterns: Vec<String>,
+}
+
+pub fn detect_scan_mode(root: &Path, explicit: Option<ScanMode>) -> ScanMode {
+    if let Some(m) = explicit {
+        return m;
+    }
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let name = canonical
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name == "management" {
+        ScanMode::Management
+    } else {
+        ScanMode::Source
+    }
+}
+
+pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
+    let mode = detect_scan_mode(&opts.root, opts.mode);
+    let walk = walk_workspace(&opts.root, &opts.ignore_patterns)?;
+    let git_root = git::find_repo_root(&opts.root)?;
+
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut checked_anchors = 0usize;
+
+    // 1. AI pollution check (source mode only)
+    if mode == ScanMode::Source {
+        for polluted in &walk.ai_pollution_files {
+            let rel_str = to_posix_string(polluted);
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                rule: RuleId::AiPollution,
+                file: rel_str.clone(),
+                line: None,
+                message: format!(
+                    "AI tool instruction file '{rel_str}' is forbidden in source repository"
+                ),
+                target: Some(rel_str),
+            });
+        }
+    }
+
+    // Build lookup map of discovered markdown docs (lowercase posix -> canonical posix)
+    let mut doc_lookup: HashMap<String, String> = HashMap::new();
+    let mut all_doc_keys: Vec<String> = Vec::new();
+    for rel in &walk.markdown_files {
+        let posix = to_posix_string(rel);
+        doc_lookup.insert(posix.to_ascii_lowercase(), posix.clone());
+        all_doc_keys.push(posix);
+    }
+
+    // 2. Check root README.md presence (exact uppercase filename)
+    let has_exact_root_readme = all_doc_keys.iter().any(|p| p == "README.md");
+    if !all_doc_keys.is_empty() && !has_exact_root_readme {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            rule: RuleId::MissingRootReadme,
+            file: "README.md".to_string(),
+            line: None,
+            message: "root entry 'README.md' (uppercase) is missing".to_string(),
+            target: None,
+        });
+    }
+
+    // Adjacency list for tree reachability (source doc posix -> linked doc posix)
+    let mut graph: HashMap<String, Vec<String>> = HashMap::new();
+
+    // 3. Per-document checks
+    for rel_path in &walk.markdown_files {
+        let doc_posix = to_posix_string(rel_path);
+        let full_path = opts.root.join(rel_path);
+
+        // Index filename check (skip tasks/ and archive/ in management mode)
+        if !is_management_process_doc(mode, &doc_posix) {
+            if let Some(fname) = rel_path.file_name().and_then(|s| s.to_str()) {
+                if fname.eq_ignore_ascii_case("readme.md") && fname != "README.md" {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        rule: RuleId::InvalidIndexName,
+                        file: doc_posix.clone(),
+                        line: None,
+                        message: format!(
+                            "directory index '{fname}' must be uppercase 'README.md'"
+                        ),
+                        target: Some(doc_posix.clone()),
+                    });
+                } else if fname.eq_ignore_ascii_case("index.md") {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        rule: RuleId::InvalidIndexName,
+                        file: doc_posix.clone(),
+                        line: None,
+                        message: "directory index must be named 'README.md', not 'index.md'"
+                            .to_string(),
+                        target: Some(doc_posix.clone()),
+                    });
+                }
+            }
+        }
+
+        let content = fs::read_to_string(&full_path).map_err(|source| EdmError::Io {
+            path: full_path.clone(),
+            source,
+        })?;
+        let parsed = parse_markdown(&content);
+
+        // 3a. Anchor checks
+        checked_anchors += anchor::check_doc_anchors(
+            &doc_posix,
+            &parsed.anchors,
+            git_root.as_deref(),
+            &mut diagnostics,
+        )?;
+
+        // 3b. Link & boundary checks
+        let doc_parent = rel_path.parent().unwrap_or(Path::new(""));
+        for link in &parsed.links {
+            if is_external_or_anchor_link(&link.target) {
+                continue;
+            }
+
+            let raw_target = strip_fragment_and_query(&link.target);
+            if raw_target.is_empty() {
+                continue;
+            }
+            let decoded = decode_percent_spaces(&raw_target);
+
+            // Absolute path / deprecated path checks
+            if decoded.starts_with('/')
+                || decoded.starts_with('\\')
+                || has_windows_drive_prefix(&decoded)
+            {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    rule: RuleId::InvalidPath,
+                    file: doc_posix.clone(),
+                    line: Some(link.line),
+                    message: format!("link must use a relative path, not '{decoded}'"),
+                    target: Some(link.target.clone()),
+                });
+                continue;
+            }
+
+            if contains_segment_ci(&decoded, ".dev-management") {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    rule: RuleId::InvalidPath,
+                    file: doc_posix.clone(),
+                    line: Some(link.line),
+                    message: "link references deprecated directory '.dev-management'".to_string(),
+                    target: Some(link.target.clone()),
+                });
+                continue;
+            }
+
+            // Normalize relative path against scan root
+            let normalized = normalize_relative(doc_parent, &decoded);
+
+            // Source mode boundary rules
+            if mode == ScanMode::Source
+                && (normalized.escaped_root
+                    || contains_segment_ci(&decoded, "management"))
+            {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    rule: RuleId::BoundaryViolation,
+                    file: doc_posix.clone(),
+                    line: Some(link.line),
+                    message: format!(
+                        "source repository link must not escape repo or reference 'management': '{decoded}'"
+                    ),
+                    target: Some(link.target.clone()),
+                });
+                continue;
+            }
+
+            // Existence check on disk
+            let resolved_fs_path = resolve_on_disk(&opts.root, doc_parent, &decoded);
+            if !resolved_fs_path.exists() {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    rule: RuleId::DeadLink,
+                    file: doc_posix.clone(),
+                    line: Some(link.line),
+                    message: format!("broken link target does not exist: '{decoded}'"),
+                    target: Some(link.target.clone()),
+                });
+                continue;
+            }
+
+            // Record edge in doc reachability graph (only for targets inside scan root)
+            if !normalized.escaped_root && !link.is_image {
+                let mut candidate_posix = normalized.posix.clone();
+                if resolved_fs_path.is_dir() {
+                    if candidate_posix.is_empty() {
+                        candidate_posix = "README.md".to_string();
+                    } else {
+                        candidate_posix = format!("{candidate_posix}/README.md");
+                    }
+                }
+                if let Some(canonical_target) =
+                    doc_lookup.get(&candidate_posix.to_ascii_lowercase())
+                {
+                    graph
+                        .entry(doc_posix.clone())
+                        .or_default()
+                        .push(canonical_target.clone());
+                }
+            }
+        }
+    }
+
+    // 4. Tree reachability BFS for orphan detection
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    if has_exact_root_readme {
+        visited.insert("README.md".to_string());
+        queue.push_back("README.md".to_string());
+    }
+
+    while let Some(curr) = queue.pop_front() {
+        if let Some(neighbors) = graph.get(&curr) {
+            for next in neighbors {
+                if visited.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+
+    for doc_posix in &all_doc_keys {
+        if visited.contains(doc_posix) {
+            continue;
+        }
+        // Exempt standard root CHANGELOG.md from tree-reachability requirement.
+        if doc_posix.eq_ignore_ascii_case("CHANGELOG.md") {
+            continue;
+        }
+        // If root README.md was missing because it was misnamed readme.md / index.md, avoid duplicate orphan noise.
+        if !has_exact_root_readme
+            && (doc_posix.eq_ignore_ascii_case("readme.md")
+                || doc_posix.eq_ignore_ascii_case("index.md"))
+        {
+            continue;
+        }
+        // In management mode, tasks/ and archive/ are process/historical areas, not part of active guidance tree.
+        if is_management_process_doc(mode, doc_posix) {
+            continue;
+        }
+
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            rule: RuleId::OrphanDoc,
+            file: doc_posix.clone(),
+            line: None,
+            message: format!(
+                "document '{doc_posix}' is unreachable from root README.md (orphan doc)"
+            ),
+            target: None,
+        });
+    }
+
+    let root_display = opts.root.display().to_string();
+    Ok(CheckReport::new(
+        root_display,
+        mode,
+        opts.strict,
+        all_doc_keys.len(),
+        checked_anchors,
+        diagnostics,
+    ))
+}
+
+pub(crate) fn is_management_process_doc(mode: ScanMode, doc_posix: &str) -> bool {
+    if mode != ScanMode::Management {
+        return false;
+    }
+    let lower = doc_posix.to_ascii_lowercase();
+    lower.starts_with("tasks/") || lower.starts_with("archive/")
+}
+
+pub(crate) fn strip_fragment_and_query(target: &str) -> String {
+    let s = target.trim();
+    let end = s
+        .find(['#', '?'])
+        .unwrap_or(s.len());
+    s[..end].trim().to_string()
+}
+
+pub(crate) fn decode_percent_spaces(s: &str) -> String {
+    s.replace("%20", " ")
+}
+
+fn contains_segment_ci(raw: &str, needle: &str) -> bool {
+    raw.replace('\\', "/")
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(needle))
+}
+
+pub(crate) struct NormalizedRel {
+    pub posix: String,
+    pub escaped_root: bool,
+}
+
+pub(crate) fn normalize_relative(doc_parent: &Path, target: &str) -> NormalizedRel {
+    let mut stack: Vec<String> = Vec::new();
+    for comp in doc_parent.components() {
+        if let Component::Normal(s) = comp {
+            stack.push(s.to_string_lossy().into_owned());
+        }
+    }
+
+    let mut escaped_root = false;
+    for seg in target.replace('\\', "/").split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    escaped_root = true;
+                }
+            }
+            other => stack.push(other.to_string()),
+        }
+    }
+
+    NormalizedRel {
+        posix: stack.join("/"),
+        escaped_root,
+    }
+}
+
+pub(crate) fn resolve_on_disk(root: &Path, doc_parent: &Path, target: &str) -> PathBuf {
+    let mut path = root.join(doc_parent);
+    for seg in target.replace('\\', "/").split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                path.pop();
+            }
+            other => path.push(other),
+        }
+    }
+    path
+}

@@ -1,0 +1,19 @@
+{
+  "id": "eucli-doc-manager",
+  "name": "eucli-doc-manager",
+  "description": "Zero-pollution documentation health & Git dependency anchor checker (edm)",
+  "versionSource": "Cargo.toml",
+  "package": {
+    "windowsExecutable": "edm.exe",
+    "include": [
+      "README.md",
+      "docs/README.md",
+      "docs/usage.md",
+      "docs/anchor-syntax.md",
+      "docs/development.md"
+    ]
+  },
+  "verify": {
+    "versionArgs": ["--version"]
+  }
+}
