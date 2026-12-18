@@ -270,7 +270,10 @@ pub fn parse_anchor_comment_body(body: &str, line: usize) -> Option<ParsedAnchor
             reason: "anchor path must be relative to git repository root".to_string(),
         });
     }
-    if path.split('/').any(|seg| seg == ".." || seg == "." || seg.is_empty()) {
+    if path
+        .split('/')
+        .any(|seg| seg == ".." || seg == "." || seg.is_empty())
+    {
         return Some(ParsedAnchor::Invalid {
             line,
             raw,
@@ -562,7 +565,8 @@ Ignore `[fake](nope.md)` and `<!-- edm-dep: fake.rs @ 1234567 -->`.
 
     #[test]
     fn flags_malformed_anchor() {
-        let md = "<!-- edm-dep: src\\cli.rs @ a1b2c3d -->\n<!-- edm-dep: src/cli.rs @ nothash -->\n";
+        let md =
+            "<!-- edm-dep: src\\cli.rs @ a1b2c3d -->\n<!-- edm-dep: src/cli.rs @ nothash -->\n";
         let parsed = parse_markdown(md);
         assert_eq!(parsed.anchors.len(), 2);
         assert!(matches!(parsed.anchors[0], ParsedAnchor::Invalid { .. }));

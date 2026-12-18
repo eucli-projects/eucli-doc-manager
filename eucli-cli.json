@@ -5,6 +5,7 @@
   "versionSource": "Cargo.toml",
   "package": {
     "windowsExecutable": "edm.exe",
+    "linuxExecutable": "edm",
     "include": [
       "README.md",
       "docs/README.md",

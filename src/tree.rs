@@ -256,8 +256,8 @@ pub fn build_tree(opts: &TreeOptions) -> Result<TreeReport> {
 
     for key in &all_doc_keys {
         let is_reachable = visited.contains(key);
-        let is_exempt = key.eq_ignore_ascii_case("CHANGELOG.md")
-            || is_management_process_doc(mode, key);
+        let is_exempt =
+            key.eq_ignore_ascii_case("CHANGELOG.md") || is_management_process_doc(mode, key);
         let is_orphan = !is_reachable && !is_exempt;
 
         if is_reachable {
@@ -425,7 +425,11 @@ impl DirBuilder {
         let mut nodes = Vec::new();
         for full_posix in self.files {
             if let Some(meta) = metas.get(&full_posix) {
-                let name = full_posix.rsplit('/').next().unwrap_or(&full_posix).to_string();
+                let name = full_posix
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&full_posix)
+                    .to_string();
                 nodes.push(TreeNode::Doc {
                     name,
                     meta: meta.clone(),

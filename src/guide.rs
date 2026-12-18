@@ -68,10 +68,15 @@ pub fn render_guide(topic: Option<&str>, json: bool) -> Result<String> {
             out.push_str(
                 "`edm`（`eucli-doc-manager`）是零污染的仓库文档体检与 Git 依赖锚点追踪 CLI。\n",
             );
-            out.push_str("正文直接内嵌自源码仓 `docs/`（单一事实源）；完整命令行参数见 `edm --help`。\n\n");
+            out.push_str(
+                "正文直接内嵌自源码仓 `docs/`（单一事实源）；完整命令行参数见 `edm --help`。\n\n",
+            );
 
             for t in TOPICS {
-                out.push_str(&format!("- **`{}`**（{}）：{}\n", t.name, t.title, t.summary));
+                out.push_str(&format!(
+                    "- **`{}`**（{}）：{}\n",
+                    t.name, t.title, t.summary
+                ));
                 out.push_str(&format!("  - 建议时机：{}\n", t.when_to_read));
                 out.push_str(&format!("  - 获取全文：`edm guide {}`\n", t.name));
             }

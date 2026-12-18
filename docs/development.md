@@ -7,12 +7,16 @@
 ## 常用命令
 
 ```bash
-# 编译发布版单二进制（产物位于 target/release/edm.exe）
+# 编译发布版单二进制（Windows 位于 target/release/edm.exe，Linux 位于 target/release/edm）
 cargo build --release
+
+# 格式检查与静态检查
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 
 # 运行全部单元测试与端到端集成测试
 cargo test
 
 # 用刚编出的 edm 对本仓库做只读自检
-cargo run -- check .
+cargo run -- check --strict .
 ```

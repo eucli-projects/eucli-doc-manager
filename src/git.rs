@@ -122,18 +122,20 @@ pub fn strip_win_verbatim_prefix(path: &Path) -> PathBuf {
 }
 
 pub fn repo_relative_posix(repo_root: &Path, target_file: &Path) -> Result<String> {
-    let canon_root = strip_win_verbatim_prefix(
-        &std::fs::canonicalize(repo_root).map_err(|source| EdmError::Io {
-            path: repo_root.to_path_buf(),
-            source,
-        })?,
-    );
-    let canon_file = strip_win_verbatim_prefix(
-        &std::fs::canonicalize(target_file).map_err(|source| EdmError::Io {
-            path: target_file.to_path_buf(),
-            source,
-        })?,
-    );
+    let canon_root =
+        strip_win_verbatim_prefix(&std::fs::canonicalize(repo_root).map_err(|source| {
+            EdmError::Io {
+                path: repo_root.to_path_buf(),
+                source,
+            }
+        })?);
+    let canon_file =
+        strip_win_verbatim_prefix(&std::fs::canonicalize(target_file).map_err(|source| {
+            EdmError::Io {
+                path: target_file.to_path_buf(),
+                source,
+            }
+        })?);
 
     let rel = canon_file
         .strip_prefix(&canon_root)
