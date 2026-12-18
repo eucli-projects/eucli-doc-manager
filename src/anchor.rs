@@ -178,8 +178,8 @@ pub fn collect_anchor_diffs(
     ignore_patterns: &[String],
 ) -> Result<Vec<AnchorDiffEntry>> {
     let (base_dir, docs) = collect_target_markdown_files(target, ignore_patterns)?;
-    let git_root = git::find_repo_root(&base_dir)?
-        .ok_or_else(|| EdmError::NotAGitRepo(base_dir.clone()))?;
+    let git_root =
+        git::find_repo_root(&base_dir)?.ok_or_else(|| EdmError::NotAGitRepo(base_dir.clone()))?;
 
     let mut entries = Vec::new();
     for doc_path in docs {
@@ -230,8 +230,8 @@ pub fn sync_anchors(
     dry_run: bool,
 ) -> Result<Vec<SyncChange>> {
     let (base_dir, docs) = collect_target_markdown_files(target, ignore_patterns)?;
-    let git_root = git::find_repo_root(&base_dir)?
-        .ok_or_else(|| EdmError::NotAGitRepo(base_dir.clone()))?;
+    let git_root =
+        git::find_repo_root(&base_dir)?.ok_or_else(|| EdmError::NotAGitRepo(base_dir.clone()))?;
 
     let mut all_changes = Vec::new();
 
@@ -267,13 +267,8 @@ pub fn sync_anchors(
                 continue;
             }
 
-            let updated_line = rewrite_line_anchors(
-                raw_line,
-                line_no,
-                &doc_display,
-                &git_root,
-                &mut all_changes,
-            )?;
+            let updated_line =
+                rewrite_line_anchors(raw_line, line_no, &doc_display, &git_root, &mut all_changes)?;
             if updated_line != raw_line {
                 modified = true;
             }
@@ -542,8 +537,7 @@ fn update_pinned_targets_on_line(
 }
 
 fn count_unpaired_backticks(a: &str, b: &str) -> bool {
-    let total = a.bytes().filter(|&c| c == b'`').count()
-        + b.bytes().filter(|&c| c == b'`').count();
+    let total = a.bytes().filter(|&c| c == b'`').count() + b.bytes().filter(|&c| c == b'`').count();
     total % 2 == 1
 }
 

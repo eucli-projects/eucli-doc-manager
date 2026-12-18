@@ -165,7 +165,10 @@ pub fn print_tree_report(report: &TreeReport, json: bool) {
             if !report.orphans.is_empty() {
                 println!("\n[未挂树 / 野文档 ({})]", report.orphans.len());
                 for orphan in &report.orphans {
-                    println!("- {}", format_doc_headline(&orphan.path, orphan, report.level));
+                    println!(
+                        "- {}",
+                        format_doc_headline(&orphan.path, orphan, report.level)
+                    );
                     print_doc_details(orphan, "    ", report.level);
                 }
             }
@@ -221,10 +224,7 @@ fn render_children(nodes: &[TreeNode], prefix: &str, level: u8) {
                 meta,
                 children,
             } => {
-                println!(
-                    "{prefix}{branch}{}",
-                    format_doc_headline(name, meta, level)
-                );
+                println!("{prefix}{branch}{}", format_doc_headline(name, meta, level));
                 let detail_prefix = if children.is_empty() {
                     format!("{child_prefix}  ")
                 } else {

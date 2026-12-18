@@ -54,7 +54,11 @@ fn clean_source_repo_passes_with_zero_exit_code() {
         "docs/README.md",
         "> Parent: [Root](../README.md)\n\nSee [Usage](usage.md).\n",
     );
-    write(root, "docs/usage.md", "> Parent: [Docs](README.md)\n\nUsage text.\n");
+    write(
+        root,
+        "docs/usage.md",
+        "> Parent: [Docs](README.md)\n\nUsage text.\n",
+    );
 
     git(root, &["add", "."]);
     git(root, &["commit", "-m", "initial"]);
@@ -121,10 +125,7 @@ fn catches_structural_boundary_and_ai_pollution_errors() {
 
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
     let diags = json["diagnostics"].as_array().unwrap();
-    let rules: Vec<&str> = diags
-        .iter()
-        .map(|d| d["rule"].as_str().unwrap())
-        .collect();
+    let rules: Vec<&str> = diags.iter().map(|d| d["rule"].as_str().unwrap()).collect();
 
     assert!(rules.contains(&"dead-link"), "rules: {rules:?}");
     assert!(rules.contains(&"orphan-doc"), "rules: {rules:?}");
@@ -214,7 +215,10 @@ fn anchor_lifecycle_pin_dirty_stale_diff_and_sync() {
         .output()
         .unwrap();
     assert_eq!(dry.status.code(), Some(0));
-    assert_eq!(fs::read_to_string(root.join("docs/guide.md")).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(root.join("docs/guide.md")).unwrap(),
+        before
+    );
 
     // 6. edm sync refreshes stale anchor and check --strict passes
     let sync = Command::new(edm_bin())
@@ -335,7 +339,11 @@ fn tree_command_renders_three_levels_dir_and_links_views() {
     init_git_repo(root);
 
     write(root, "src/cli.rs", "pub fn run() {}\n");
-    write(root, "README.md", "# Demo Tool\n\nRoot intro sentence.\n\nSee [Docs](docs/README.md).\n");
+    write(
+        root,
+        "README.md",
+        "# Demo Tool\n\nRoot intro sentence.\n\nSee [Docs](docs/README.md).\n",
+    );
     write(
         root,
         "docs/README.md",

@@ -98,8 +98,12 @@ impl CheckReport {
                 Severity::Error => 0,
                 Severity::Warning => 1,
             };
-            (sev_a, &a.file, a.line.unwrap_or(0), a.rule.as_str())
-                .cmp(&(sev_b, &b.file, b.line.unwrap_or(0), b.rule.as_str()))
+            (sev_a, &a.file, a.line.unwrap_or(0), a.rule.as_str()).cmp(&(
+                sev_b,
+                &b.file,
+                b.line.unwrap_or(0),
+                b.rule.as_str(),
+            ))
         });
 
         let errors = diagnostics

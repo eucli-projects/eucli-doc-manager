@@ -96,9 +96,7 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
                         rule: RuleId::InvalidIndexName,
                         file: doc_posix.clone(),
                         line: None,
-                        message: format!(
-                            "directory index '{fname}' must be uppercase 'README.md'"
-                        ),
+                        message: format!("directory index '{fname}' must be uppercase 'README.md'"),
                         target: Some(doc_posix.clone()),
                     });
                 } else if fname.eq_ignore_ascii_case("index.md") {
@@ -175,8 +173,7 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
 
             // Source mode boundary rules
             if mode == ScanMode::Source
-                && (normalized.escaped_root
-                    || contains_segment_ci(&decoded, "management"))
+                && (normalized.escaped_root || contains_segment_ci(&decoded, "management"))
             {
                 diagnostics.push(Diagnostic {
                     severity: Severity::Error,
@@ -298,9 +295,7 @@ pub(crate) fn is_management_process_doc(mode: ScanMode, doc_posix: &str) -> bool
 
 pub(crate) fn strip_fragment_and_query(target: &str) -> String {
     let s = target.trim();
-    let end = s
-        .find(['#', '?'])
-        .unwrap_or(s.len());
+    let end = s.find(['#', '?']).unwrap_or(s.len());
     s[..end].trim().to_string()
 }
 
