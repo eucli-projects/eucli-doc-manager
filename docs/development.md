@@ -19,4 +19,8 @@ cargo test
 
 # 用刚编出的 edm 对本仓库做只读自检
 cargo run -- check --strict .
+
+# 通过 eucli-run 查看与低频跟踪云端 CI（30 秒安全间隔）
+eucli-run run eucli-doc-manager ci-status
+eucli-run run eucli-doc-manager ci-watch -- <run-id>
 ```
