@@ -24,3 +24,8 @@ cargo run -- check --strict .
 eucli-run run eucli-doc-manager ci-status
 eucli-run run eucli-doc-manager ci-watch -- <run-id>
 ```
+
+## 发布（Release）
+
+- **默认方式（云端发布）**：在 GitHub Actions 手动触发 [`.github/workflows/release.yml`](../.github/workflows/release.yml)（例如 `gh workflow run release.yml -f dry_run=true` 预演，`gh workflow run release.yml` 正式发布）。底层调用 `eucli-projects/release-workflows/.github/workflows/release-cli.yml@main`，成品发布到本仓 GitHub Releases 并原子更新 `eucli-projects/eucli-cli-release` 的 `catalog.json`；组织公开仓自动继承 `INDEX_REPO_TOKEN`。
+- **可选方式（本地发布）**：仅在明确要求本地执行时，使用同一套零依赖 `eucli-projects/release-workflows` 引擎（`node <release-workflows>/bin/release.mjs cli --repo . ...`），不使用已退役的旧版外部发布 CLI。
