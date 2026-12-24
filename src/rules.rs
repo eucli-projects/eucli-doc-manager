@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -13,7 +13,19 @@ pub struct CheckOptions {
     pub root: PathBuf,
     pub mode: Option<ScanMode>,
     pub strict: bool,
+    pub max_depth: Option<usize>,
     pub ignore_patterns: Vec<String>,
+}
+
+pub fn resolve_max_depth(mode: ScanMode, explicit: Option<usize>) -> Option<usize> {
+    match explicit {
+        Some(0) => None,
+        Some(limit) => Some(limit),
+        None => match mode {
+            ScanMode::Source => Some(1),
+            ScanMode::Management => None,
+        },
+    }
 }
 
 pub fn detect_scan_mode(root: &Path, explicit: Option<ScanMode>) -> ScanMode {
@@ -224,18 +236,21 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
         }
     }
 
-    // 4. Tree reachability BFS for orphan detection
-    let mut visited: HashSet<String> = HashSet::new();
+    // 4. Shortest-hop BFS from root README.md for orphan & max-depth checks
+    let effective_max_depth = resolve_max_depth(mode, opts.max_depth);
+    let mut distances: HashMap<String, usize> = HashMap::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     if has_exact_root_readme {
-        visited.insert("README.md".to_string());
+        distances.insert("README.md".to_string(), 0);
         queue.push_back("README.md".to_string());
     }
 
     while let Some(curr) = queue.pop_front() {
+        let curr_dist = distances[&curr];
         if let Some(neighbors) = graph.get(&curr) {
             for next in neighbors {
-                if visited.insert(next.clone()) {
+                if !distances.contains_key(next) {
+                    distances.insert(next.clone(), curr_dist + 1);
                     queue.push_back(next.clone());
                 }
             }
@@ -243,18 +258,8 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
     }
 
     for doc_posix in &all_doc_keys {
-        if visited.contains(doc_posix) {
-            continue;
-        }
-        // Exempt standard root CHANGELOG.md from tree-reachability requirement.
+        // Exempt standard root CHANGELOG.md from reachability & depth rules.
         if doc_posix.eq_ignore_ascii_case("CHANGELOG.md") {
-            continue;
-        }
-        // If root README.md was missing because it was misnamed readme.md / index.md, avoid duplicate orphan noise.
-        if !has_exact_root_readme
-            && (doc_posix.eq_ignore_ascii_case("readme.md")
-                || doc_posix.eq_ignore_ascii_case("index.md"))
-        {
             continue;
         }
         // In management mode, tasks/ and archive/ are process/historical areas, not part of active guidance tree.
@@ -262,16 +267,50 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
             continue;
         }
 
-        diagnostics.push(Diagnostic {
-            severity: Severity::Error,
-            rule: RuleId::OrphanDoc,
-            file: doc_posix.clone(),
-            line: None,
-            message: format!(
-                "document '{doc_posix}' is unreachable from root README.md (orphan doc)"
-            ),
-            target: None,
-        });
+        match distances.get(doc_posix) {
+            Some(&dist) => {
+                if let Some(limit) = effective_max_depth {
+                    if dist > limit {
+                        let guidance = if limit == 1 {
+                            "link it directly in root README.md".to_string()
+                        } else {
+                            format!(
+                                "shorten its link chain from root README.md to at most {limit} hops"
+                            )
+                        };
+                        diagnostics.push(Diagnostic {
+                            severity: Severity::Error,
+                            rule: RuleId::DepthExceeded,
+                            file: doc_posix.clone(),
+                            line: None,
+                            message: format!(
+                                "document '{doc_posix}' is {dist} hops from root README.md (exceeds max depth {limit}); {guidance}"
+                            ),
+                            target: None,
+                        });
+                    }
+                }
+            }
+            None => {
+                // If root README.md was missing because it was misnamed readme.md / index.md, avoid duplicate orphan noise.
+                if !has_exact_root_readme
+                    && (doc_posix.eq_ignore_ascii_case("readme.md")
+                        || doc_posix.eq_ignore_ascii_case("index.md"))
+                {
+                    continue;
+                }
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    rule: RuleId::OrphanDoc,
+                    file: doc_posix.clone(),
+                    line: None,
+                    message: format!(
+                        "document '{doc_posix}' is unreachable from root README.md (orphan doc)"
+                    ),
+                    target: None,
+                });
+            }
+        }
     }
 
     let root_display = opts.root.display().to_string();
@@ -279,6 +318,7 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
         root_display,
         mode,
         opts.strict,
+        effective_max_depth,
         all_doc_keys.len(),
         checked_anchors,
         diagnostics,

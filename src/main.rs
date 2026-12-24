@@ -27,6 +27,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             path,
             mode,
             strict,
+            max_depth,
             json,
             ignore_patterns,
         } => {
@@ -34,6 +35,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 root: path,
                 mode: mode.into_option(),
                 strict,
+                max_depth,
                 ignore_patterns,
             })?;
             output::print_check_report(&report, json);
