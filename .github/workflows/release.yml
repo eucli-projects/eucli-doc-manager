@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '仅构建与离线校验预演（不上传 Release、不写远端索引）'
+        type: boolean
+        required: false
+        default: false
+      force:
+        description: '覆写同版本 Release 资产与索引快照'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: edm.exe
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin_name: edm
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            bin_name: edm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary (${{ matrix.target }})
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Verify binary version and self-check
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          ls -lh "$BIN"
+          "$BIN" --version
+          "$BIN" check --strict .
+
+      - name: Upload CLI platform binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.platform }}
+          path: target/${{ matrix.target }}/release/${{ matrix.bin_name }}
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Package, Verify & Publish
+    needs: [build]
+    permissions:
+      contents: write
+    uses: noelle-silva/release-workflows/.github/workflows/release-cli.yml@main
+    with:
+      dry_run: ${{ inputs.dry_run }}
+      force: ${{ inputs.force }}
+    secrets:
+      INDEX_REPO_TOKEN: ${{ secrets.INDEX_REPO_TOKEN }}
