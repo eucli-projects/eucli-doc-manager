@@ -17,12 +17,22 @@
 | `edm pin <doc> <files>...` | 为指定文档追加或更新文件的最新依赖锚点（支持 `--dry-run`） | 仅写入锚点注释行 |
 | `edm guide [topic]` | 输出内嵌使用指南（`list` / `usage` / `anchors` / `all`） | 纯只读 |
 
-## 双扫描模式
+## 双扫描模式与一跳直达门禁
 
-通过 `--mode auto|source|management` 指定（默认 `auto`）：
+通过 `--mode auto|source|management` 指定（默认 `auto`），通过 `--max-depth <N>` 控制从根 `README.md` 出发的最大链接跳数：
 
-- **`source`（源码仓模式）**：执行全量检查——死链、无人链接的野文档、小写 `readme.md` / `index.md`、绝对路径与废弃 `.dev-management/`、越界引用仓外或 `management/`、AI 工具污染文件（如 `AGENTS.md` / `CLAUDE.md`），以及全部锚点检查。
-- **`management`（管理区模式）**：目标目录名为 `management` 时自动启用。放行向同级源码仓的单向引用，并跳过 `tasks/` 与 `archive/` 下的野文档与索引命名检查；其余死链、路径与锚点检查照常执行。
+- **`source`（源码仓模式）**：执行全量检查——死链、无人链接的野文档、**默认最大跳数 1（一跳直达硬门禁，`depth-exceeded`）**、小写 `readme.md` / `index.md`、绝对路径与废弃 `.dev-management/`、越界引用仓外或 `management/`、AI 工具污染文件（如 `AGENTS.md` / `CLAUDE.md`），以及全部锚点检查。确需放宽跳数时可显式传 `--max-depth <N>`（`0` 表示不限制）。
+- **`management`（管理区模式）**：目标目录名为 `management` 时自动启用。默认不限制最大跳数，放行向同级源码仓的单向引用，并跳过 `tasks/` 与 `archive/` 下的野文档与索引命名检查；其余死链、路径与锚点检查照常执行。
+
+## 云端轻量文档门禁（共享可复用工作流）
+
+本仓库直接提供零编译的共享云端工作流 `.github/workflows/reusable-doc-check.yml`（在 `ubuntu-latest` 上下载并校验 `edm` 发布包 SHA-256，十几秒完成全仓严格体检），任意业务仓库只需增加一个十行薄工作流即可接入：
+
+```yaml
+jobs:
+  doc-check:
+    uses: eucli-projects/eucli-doc-manager/.github/workflows/reusable-doc-check.yml@main
+```
 
 ## 退出码与分级
 

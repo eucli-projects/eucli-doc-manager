@@ -1,0 +1,107 @@
+name: Reusable Doc Check (edm)
+
+on:
+  workflow_call:
+    inputs:
+      edm_version:
+        description: 'eucli-doc-manager release version (e.g. 0.4.0) or latest'
+        type: string
+        required: false
+        default: 'latest'
+      path:
+        description: 'Target directory to scan'
+        type: string
+        required: false
+        default: '.'
+      mode:
+        description: 'Scan mode: auto | source | management'
+        type: string
+        required: false
+        default: 'auto'
+      max_depth:
+        description: 'Optional hop limit override from root README.md (empty = edm default: 1 in source mode, unlimited in management mode; 0 = unlimited)'
+        type: string
+        required: false
+        default: ''
+      strict:
+        description: 'Treat warnings (such as anchor drift) as failures'
+        type: boolean
+        required: false
+        default: true
+      ignore:
+        description: 'Comma-separated glob patterns passed to --ignore'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  doc-check:
+    name: Documentation Gate (edm)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download & verify edm (linux-x86_64)
+        shell: bash
+        env:
+          EDM_VERSION: ${{ inputs.edm_version }}
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/edm"
+          mkdir -p "$dest"
+          if [ "$EDM_VERSION" = "latest" ] || [ -z "$EDM_VERSION" ]; then
+            base="https://github.com/eucli-projects/eucli-doc-manager/releases/latest/download"
+          else
+            ver="${EDM_VERSION#v}"
+            base="https://github.com/eucli-projects/eucli-doc-manager/releases/download/eucli-doc-manager-v${ver}"
+          fi
+          curl -fsSL "$base/edm-linux-x86_64" -o "$dest/edm"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$dest/SHA256SUMS.txt"
+          expected="$(grep -E '[[:space:]][*]?edm-linux-x86_64$' "$dest/SHA256SUMS.txt" | awk '{print $1}')"
+          if [ -z "$expected" ]; then
+            echo "Missing SHA-256 entry for edm-linux-x86_64 in SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          actual="$(sha256sum "$dest/edm" | awk '{print $1}')"
+          if [ "$expected" != "$actual" ]; then
+            echo "SHA-256 mismatch for edm-linux-x86_64: expected=$expected actual=$actual" >&2
+            exit 1
+          fi
+          chmod +x "$dest/edm"
+          echo "$dest" >> "$GITHUB_PATH"
+          "$dest/edm" --version
+
+      - name: Run edm documentation check
+        shell: bash
+        env:
+          EDM_PATH: ${{ inputs.path }}
+          EDM_MODE: ${{ inputs.mode }}
+          EDM_MAX_DEPTH: ${{ inputs.max_depth }}
+          EDM_STRICT: ${{ inputs.strict }}
+          EDM_IGNORE: ${{ inputs.ignore }}
+        run: |
+          set -euo pipefail
+          args=(check --mode "$EDM_MODE")
+          if [ -n "$EDM_MAX_DEPTH" ]; then
+            args+=(--max-depth "$EDM_MAX_DEPTH")
+          fi
+          if [ "$EDM_STRICT" = "true" ]; then
+            args+=(--strict)
+          fi
+          if [ -n "$EDM_IGNORE" ]; then
+            IFS=',' read -ra patterns <<< "$EDM_IGNORE"
+            for pat in "${patterns[@]}"; do
+              trimmed="$(echo "$pat" | xargs)"
+              if [ -n "$trimmed" ]; then
+                args+=(--ignore "$trimmed")
+              fi
+            done
+          fi
+          args+=("$EDM_PATH")
+          edm "${args[@]}"

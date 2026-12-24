@@ -48,6 +48,10 @@ pub enum Commands {
         #[arg(long)]
         strict: bool,
 
+        /// Maximum link hop depth from root README.md (default: 1 in source mode; 0 = unlimited; management mode defaults to unlimited)
+        #[arg(long, value_name = "N")]
+        max_depth: Option<usize>,
+
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,

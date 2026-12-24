@@ -47,7 +47,11 @@ fn clean_source_repo_passes_with_zero_exit_code() {
     init_git_repo(root);
 
     write(root, "src/main.rs", "fn main() {}\n");
-    write(root, "README.md", "# Demo\n\nSee [Docs](docs/README.md).\n");
+    write(
+        root,
+        "README.md",
+        "# Demo\n\n- [Docs](docs/README.md)\n- [Usage](docs/usage.md)\n",
+    );
     write(root, "CHANGELOG.md", "# Changelog\n");
     write(
         root,
@@ -468,4 +472,120 @@ fn guide_command_prints_catalog_topics_all_and_rejects_unknown() {
         .output()
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn source_mode_enforces_one_hop_depth_by_default_and_supports_overrides() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    write(root, "README.md", "# Demo\n\n- [Docs](docs/README.md)\n");
+    write(
+        root,
+        "docs/README.md",
+        "> Parent: [Root](../README.md)\n\n- [Usage](usage.md)\n",
+    );
+    write(
+        root,
+        "docs/usage.md",
+        "> Parent: [Docs](README.md)\n\n- [Deep](deep.md)\n",
+    );
+    write(root, "docs/deep.md", "# Deep doc\n");
+    write(root, "docs/orphan.md", "# Truly orphan\n");
+
+    // 1. Default source mode (max_depth = 1): usage.md (2 hops) and deep.md (3 hops) fail depth-exceeded;
+    //    orphan.md fails ONLY orphan-doc (never duplicated as depth-exceeded).
+    let default_out = Command::new(edm_bin())
+        .args(["check", "--json"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(default_out.status.code(), Some(1));
+    let json: Value = serde_json::from_slice(&default_out.stdout).unwrap();
+    assert_eq!(json["max_depth"], 1);
+    let diags = json["diagnostics"].as_array().unwrap();
+    let pairs: Vec<(&str, &str)> = diags
+        .iter()
+        .map(|d| (d["file"].as_str().unwrap(), d["rule"].as_str().unwrap()))
+        .collect();
+    assert!(
+        pairs.contains(&("docs/usage.md", "depth-exceeded")),
+        "pairs: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("docs/deep.md", "depth-exceeded")),
+        "pairs: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("docs/orphan.md", "orphan-doc")),
+        "pairs: {pairs:?}"
+    );
+    assert!(
+        !pairs.contains(&("docs/orphan.md", "depth-exceeded")),
+        "orphan must not also report depth-exceeded: {pairs:?}"
+    );
+
+    // 2. Remove orphan and test --max-depth 2 (allows usage.md at 2 hops, rejects deep.md at 3 hops)
+    fs::remove_file(root.join("docs/orphan.md")).unwrap();
+    let depth2_out = Command::new(edm_bin())
+        .args(["check", "--max-depth", "2", "--json"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(depth2_out.status.code(), Some(1));
+    let d2: Value = serde_json::from_slice(&depth2_out.stdout).unwrap();
+    assert_eq!(d2["max_depth"], 2);
+    let d2_files: Vec<&str> = d2["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(d2_files, vec!["docs/deep.md"]);
+
+    // 3. --max-depth 0 disables hop depth check completely
+    let unlimited_out = Command::new(edm_bin())
+        .args(["check", "--max-depth", "0", "--json"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(unlimited_out.status.code(), Some(0));
+    let unlim: Value = serde_json::from_slice(&unlimited_out.stdout).unwrap();
+    assert!(unlim.get("max_depth").is_none());
+    assert_eq!(unlim["passed"], true);
+}
+
+#[test]
+fn management_mode_defaults_to_unlimited_hop_depth() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+
+    write(
+        ws,
+        "management/README.md",
+        "# Mgmt\n- [Guide](guide/README.md)\n",
+    );
+    write(
+        ws,
+        "management/guide/README.md",
+        "# Guide\n- [Detail](detail.md)\n",
+    );
+    write(ws, "management/guide/detail.md", "# Detail\n");
+
+    let mgmt = ws.join("management");
+    let out = Command::new(edm_bin())
+        .args(["check", "--strict", "--json"])
+        .arg(&mgmt)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["mode"], "management");
+    assert!(json.get("max_depth").is_none());
+    assert_eq!(json["passed"], true);
 }

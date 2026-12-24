@@ -29,8 +29,12 @@ pub fn print_check_report(report: &CheckReport, json: bool) {
     }
 
     let status = if report.passed { "PASS" } else { "FAIL" };
+    let depth_part = match report.max_depth {
+        Some(limit) => format!(" max_depth={limit}"),
+        None => String::new(),
+    };
     println!(
-        "\n[edm] {status} | mode={mode_str} docs={} anchors={} errors={} warnings={}{}",
+        "\n[edm] {status} | mode={mode_str}{depth_part} docs={} anchors={} errors={} warnings={}{}",
         report.summary.scanned_docs,
         report.summary.checked_anchors,
         report.summary.errors,
