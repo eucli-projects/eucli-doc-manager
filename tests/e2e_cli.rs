@@ -589,3 +589,204 @@ fn management_mode_defaults_to_unlimited_hop_depth() {
     assert!(json.get("max_depth").is_none());
     assert_eq!(json["passed"], true);
 }
+
+#[test]
+fn source_mode_allows_valid_kebab_case_and_standard_root_docs() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    write(
+        root,
+        "README.md",
+        concat!(
+            "# Demo\n\n",
+            "- [Docs](docs/README.md)\n",
+            "- [Usage](docs/usage.md)\n",
+            "- [Sidecar](docs/sidecar-architecture.md)\n",
+            "- [V5 Guide](docs/v5-guide.md)\n",
+            "- [Notes](docs/2026-q4-notes.md)\n",
+            "- [Nested](nested/README.md)\n",
+            "- [License](LICENSE.md)\n",
+            "- [Contributing](CONTRIBUTING.md)\n",
+            "- [Security](SECURITY.md)\n",
+            "- [Code of Conduct](CODE_OF_CONDUCT.md)\n",
+        ),
+    );
+    write(root, "CHANGELOG.md", "# Changelog\n");
+    write(root, "LICENSE.md", "# License\n");
+    write(root, "CONTRIBUTING.md", "# Contributing\n");
+    write(root, "SECURITY.md", "# Security\n");
+    write(root, "CODE_OF_CONDUCT.md", "# Code of Conduct\n");
+    write(root, "docs/README.md", "# Docs\n");
+    write(root, "docs/usage.md", "# Usage\n");
+    write(root, "docs/sidecar-architecture.md", "# Sidecar\n");
+    write(root, "docs/v5-guide.md", "# V5 Guide\n");
+    write(root, "docs/2026-q4-notes.md", "# Notes\n");
+    write(root, "nested/README.md", "# Nested\n");
+
+    let out = Command::new(edm_bin())
+        .args(["check", "--mode", "source", "--strict", "--json"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["passed"], true);
+    assert_eq!(json["summary"]["errors"], 0);
+    assert_eq!(json["summary"]["warnings"], 0);
+}
+
+#[test]
+fn source_mode_rejects_non_kebab_case_topic_filenames() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    write(
+        root,
+        "README.md",
+        concat!(
+            "# Demo\n\n",
+            "- [Valid](docs/valid-doc.md)\n",
+            "- [Upper](docs/MyGuide.md)\n",
+            "- [Underscore](docs/my_guide.md)\n",
+            "- [Space](docs/my%20guide.md)\n",
+            "- [Chinese](docs/使用指南.md)\n",
+            "- [DoubleHyphen](docs/foo--bar.md)\n",
+            "- [LeadingHyphen](docs/-foo.md)\n",
+            "- [TrailingHyphen](docs/foo-.md)\n",
+            "- [UpperExt](docs/usage.MD)\n",
+            "- [DotInStem](docs/foo.bar.md)\n",
+            "- [NonRootStandard](docs/SECURITY.md)\n",
+            "- [WrongCaseChangelog](Changelog.md)\n",
+            "- [BadReadme](sub/readme.md)\n",
+            "- [BadIndex](other/index.md)\n",
+        ),
+    );
+    write(root, "docs/valid-doc.md", "# Valid\n");
+    write(root, "docs/MyGuide.md", "# Upper\n");
+    write(root, "docs/my_guide.md", "# Underscore\n");
+    write(root, "docs/my guide.md", "# Space\n");
+    write(root, "docs/使用指南.md", "# Chinese\n");
+    write(root, "docs/foo--bar.md", "# Double hyphen\n");
+    write(root, "docs/-foo.md", "# Leading hyphen\n");
+    write(root, "docs/foo-.md", "# Trailing hyphen\n");
+    write(root, "docs/usage.MD", "# Upper ext\n");
+    write(root, "docs/foo.bar.md", "# Dot in stem\n");
+    write(root, "docs/SECURITY.md", "# Non-root standard file\n");
+    write(root, "Changelog.md", "# Wrong case changelog\n");
+    write(root, "sub/readme.md", "# Lowercase readme\n");
+    write(root, "other/index.md", "# Index md\n");
+
+    let out = Command::new(edm_bin())
+        .args(["check", "--mode", "source", "--json"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let diags = json["diagnostics"].as_array().unwrap();
+    let pairs: Vec<(&str, &str)> = diags
+        .iter()
+        .map(|d| (d["file"].as_str().unwrap(), d["rule"].as_str().unwrap()))
+        .collect();
+
+    let expected_invalid_docs = [
+        "Changelog.md",
+        "docs/-foo.md",
+        "docs/MyGuide.md",
+        "docs/SECURITY.md",
+        "docs/foo--bar.md",
+        "docs/foo-.md",
+        "docs/foo.bar.md",
+        "docs/my guide.md",
+        "docs/my_guide.md",
+        "docs/usage.MD",
+        "docs/使用指南.md",
+    ];
+    for file in expected_invalid_docs {
+        assert!(
+            pairs.contains(&(file, "invalid-doc-name")),
+            "expected invalid-doc-name for {file}; got pairs: {pairs:?}"
+        );
+    }
+
+    // Index naming violations must emit only invalid-index-name (no duplicate invalid-doc-name).
+    assert!(pairs.contains(&("sub/readme.md", "invalid-index-name")));
+    assert!(!pairs.contains(&("sub/readme.md", "invalid-doc-name")));
+    assert!(pairs.contains(&("other/index.md", "invalid-index-name")));
+    assert!(!pairs.contains(&("other/index.md", "invalid-doc-name")));
+
+    // Valid kebab-case doc must not trigger any diagnostic.
+    assert!(!pairs.iter().any(|(f, _)| *f == "docs/valid-doc.md"));
+
+    // Every invalid-doc-name diagnostic must carry error severity and an actionable fix hint.
+    for d in diags
+        .iter()
+        .filter(|d| d["rule"].as_str() == Some("invalid-doc-name"))
+    {
+        assert_eq!(d["severity"], "error");
+        let msg = d["message"].as_str().unwrap();
+        assert!(
+            msg.contains("kebab-case") && msg.contains("rename"),
+            "missing actionable fix hint in message: {msg}"
+        );
+    }
+
+    // No unexpected extra diagnostics (11 invalid-doc-name + 2 invalid-index-name = 13).
+    assert_eq!(
+        diags.len(),
+        expected_invalid_docs.len() + 2,
+        "unexpected diagnostics: {pairs:?}"
+    );
+}
+
+#[test]
+fn management_mode_allows_chinese_and_mixed_topic_filenames() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    write(
+        root,
+        "README.md",
+        concat!(
+            "# Management Root\n\n",
+            "- [Constitution](Constitution.md)\n",
+            "- [使用指南](docs/使用指南.md)\n",
+            "- [AI使用指南](docs/AI使用指南.md)\n",
+            "- [Underscore](docs/my_design_note.md)\n",
+            "- [Spaces](docs/My%20Guide.md)\n",
+            "- [DoubleHyphen](docs/foo--bar.md)\n",
+        ),
+    );
+    write(root, "Constitution.md", "# Constitution\n");
+    write(root, "docs/使用指南.md", "# 使用指南\n");
+    write(root, "docs/AI使用指南.md", "# AI使用指南\n");
+    write(root, "docs/my_design_note.md", "# Design Note\n");
+    write(root, "docs/My Guide.md", "# My Guide\n");
+    write(root, "docs/foo--bar.md", "# Foo Bar\n");
+
+    let out = Command::new(edm_bin())
+        .args(["check", "--mode", "management", "--strict", "--json"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["mode"], "management");
+    assert_eq!(json["passed"], true);
+    assert_eq!(json["summary"]["errors"], 0);
+    assert_eq!(json["summary"]["warnings"], 0);
+}

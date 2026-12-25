@@ -21,8 +21,8 @@
 
 通过 `--mode auto|source|management` 指定（默认 `auto`），通过 `--max-depth <N>` 控制从根 `README.md` 出发的最大链接跳数：
 
-- **`source`（源码仓模式）**：执行全量检查——死链、无人链接的野文档、**默认最大跳数 1（一跳直达硬门禁，`depth-exceeded`）**、小写 `readme.md` / `index.md`、绝对路径与废弃 `.dev-management/`、越界引用仓外或 `management/`、AI 工具污染文件（如 `AGENTS.md` / `CLAUDE.md`），以及全部锚点检查。确需放宽跳数时可显式传 `--max-depth <N>`（`0` 表示不限制）。
-- **`management`（管理区模式）**：目标目录名为 `management` 时自动启用。默认不限制最大跳数，放行向同级源码仓的单向引用，并跳过 `tasks/` 与 `archive/` 下的野文档与索引命名检查；其余死链、路径与锚点检查照常执行。
+- **`source`（源码仓模式）**：执行全量检查——死链、无人链接的野文档、**默认最大跳数 1（一跳直达硬门禁，`depth-exceeded`）**、小写 `readme.md` / `index.md`（`invalid-index-name`）、**专题文档英文小写 kebab-case 命名（`invalid-doc-name`，仅豁免各目录索引 `README.md` 及仓根标准大写文件 `CHANGELOG.md` / `LICENSE.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODE_OF_CONDUCT.md`）**、绝对路径与废弃 `.dev-management/`、越界引用仓外或 `management/`、AI 工具污染文件（如 `AGENTS.md` / `CLAUDE.md`），以及全部锚点检查。确需放宽跳数时可显式传 `--max-depth <N>`（`0` 表示不限制）。
+- **`management`（管理区模式）**：目标目录名为 `management` 时自动启用。默认不限制最大跳数，放行向同级源码仓的单向引用，不限制专题文档为英文 kebab-case（允许中文或中英混合命名），并跳过 `tasks/` 与 `archive/` 下的野文档与索引命名检查；其余死链、路径与锚点检查照常执行。
 
 ## 云端轻量文档门禁（共享可复用工作流）
 
