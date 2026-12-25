@@ -9,6 +9,17 @@ use crate::markdown::{has_windows_drive_prefix, is_external_or_anchor_link, pars
 use crate::model::{CheckReport, Diagnostic, RuleId, ScanMode, Severity};
 use crate::walker::{to_posix_string, walk_workspace};
 
+/// Standard uppercase repository-root community/legal Markdown files exempted from
+/// lowercase kebab-case topic document naming in `source` mode.
+/// Directory index `README.md` is handled separately and permitted in any directory.
+const STANDARD_ROOT_DOCS: &[&str] = &[
+    "CHANGELOG.md",
+    "LICENSE.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "CODE_OF_CONDUCT.md",
+];
+
 pub struct CheckOptions {
     pub root: PathBuf,
     pub mode: Option<ScanMode>,
@@ -99,29 +110,10 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
         let doc_posix = to_posix_string(rel_path);
         let full_path = opts.root.join(rel_path);
 
-        // Index filename check (skip tasks/ and archive/ in management mode)
-        if !is_management_process_doc(mode, &doc_posix) {
-            if let Some(fname) = rel_path.file_name().and_then(|s| s.to_str()) {
-                if fname.eq_ignore_ascii_case("readme.md") && fname != "README.md" {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        rule: RuleId::InvalidIndexName,
-                        file: doc_posix.clone(),
-                        line: None,
-                        message: format!("directory index '{fname}' must be uppercase 'README.md'"),
-                        target: Some(doc_posix.clone()),
-                    });
-                } else if fname.eq_ignore_ascii_case("index.md") {
-                    diagnostics.push(Diagnostic {
-                        severity: Severity::Error,
-                        rule: RuleId::InvalidIndexName,
-                        file: doc_posix.clone(),
-                        line: None,
-                        message: "directory index must be named 'README.md', not 'index.md'"
-                            .to_string(),
-                        target: Some(doc_posix.clone()),
-                    });
-                }
+        // Filename discipline check (index naming in both modes; kebab-case topic naming in source mode)
+        if let Some(fname) = rel_path.file_name().map(|s| s.to_string_lossy()) {
+            if let Some(diag) = check_doc_filename(mode, &doc_posix, &fname) {
+                diagnostics.push(diag);
             }
         }
 
@@ -325,6 +317,74 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
     ))
 }
 
+pub(crate) fn is_valid_kebab_case_md(file_name: &str) -> bool {
+    let Some(stem) = file_name.strip_suffix(".md") else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    stem.split('-').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    })
+}
+
+fn is_standard_root_doc(doc_posix: &str) -> bool {
+    STANDARD_ROOT_DOCS.contains(&doc_posix)
+}
+
+fn check_doc_filename(mode: ScanMode, doc_posix: &str, file_name: &str) -> Option<Diagnostic> {
+    if is_management_process_doc(mode, doc_posix) {
+        return None;
+    }
+
+    if file_name.eq_ignore_ascii_case("readme.md") {
+        if file_name != "README.md" {
+            return Some(Diagnostic {
+                severity: Severity::Error,
+                rule: RuleId::InvalidIndexName,
+                file: doc_posix.to_string(),
+                line: None,
+                message: format!("directory index '{file_name}' must be uppercase 'README.md'"),
+                target: Some(doc_posix.to_string()),
+            });
+        }
+        return None;
+    }
+
+    if file_name.eq_ignore_ascii_case("index.md") {
+        return Some(Diagnostic {
+            severity: Severity::Error,
+            rule: RuleId::InvalidIndexName,
+            file: doc_posix.to_string(),
+            line: None,
+            message: "directory index must be named 'README.md', not 'index.md'".to_string(),
+            target: Some(doc_posix.to_string()),
+        });
+    }
+
+    if mode == ScanMode::Source
+        && !is_standard_root_doc(doc_posix)
+        && !is_valid_kebab_case_md(file_name)
+    {
+        return Some(Diagnostic {
+            severity: Severity::Error,
+            rule: RuleId::InvalidDocName,
+            file: doc_posix.to_string(),
+            line: None,
+            message: format!(
+                "topic document '{file_name}' must use lowercase kebab-case naming (matching ^[a-z0-9]+(?:-[a-z0-9]+)*\\.md$, e.g. 'usage-guide.md'); rename the file and update referencing links"
+            ),
+            target: Some(doc_posix.to_string()),
+        });
+    }
+
+    None
+}
+
 pub(crate) fn is_management_process_doc(mode: ScanMode, doc_posix: &str) -> bool {
     if mode != ScanMode::Management {
         return false;
@@ -393,4 +453,92 @@ pub(crate) fn resolve_on_disk(root: &Path, doc_parent: &Path, target: &str) -> P
         }
     }
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kebab_case_md_predicate_matches_exact_grammar() {
+        for valid in [
+            "a.md",
+            "0.md",
+            "usage.md",
+            "sidecar-architecture.md",
+            "v5-guide.md",
+            "2026-q4-release-notes.md",
+        ] {
+            assert!(
+                is_valid_kebab_case_md(valid),
+                "expected valid kebab-case: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            ".md",
+            "-.md",
+            "MyGuide.md",
+            "my_guide.md",
+            "my guide.md",
+            "使用指南.md",
+            "foo--bar.md",
+            "-foo.md",
+            "foo-.md",
+            "foo.bar.md",
+            "usage.MD",
+            "usage.Md",
+            "usage.txt",
+            "README.md",
+        ] {
+            assert!(
+                !is_valid_kebab_case_md(invalid),
+                "expected invalid kebab-case: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_doc_filename_enforces_source_and_management_contracts() {
+        // Directory index README.md allowed anywhere
+        assert!(check_doc_filename(ScanMode::Source, "README.md", "README.md").is_none());
+        assert!(check_doc_filename(ScanMode::Source, "docs/README.md", "README.md").is_none());
+
+        // Misnamed index files emit InvalidIndexName (never InvalidDocName)
+        let bad_readme = check_doc_filename(ScanMode::Source, "docs/README.MD", "README.MD")
+            .expect("expected diagnostic");
+        assert_eq!(bad_readme.rule, RuleId::InvalidIndexName);
+
+        let bad_index = check_doc_filename(ScanMode::Source, "docs/INDEX.md", "INDEX.md")
+            .expect("expected diagnostic");
+        assert_eq!(bad_index.rule, RuleId::InvalidIndexName);
+
+        // Standard uppercase root community/legal docs are exempt only at repo root
+        for root_doc in STANDARD_ROOT_DOCS {
+            assert!(
+                check_doc_filename(ScanMode::Source, root_doc, root_doc).is_none(),
+                "expected root exemption for {root_doc}"
+            );
+            let nested = format!("docs/{root_doc}");
+            let diag = check_doc_filename(ScanMode::Source, &nested, root_doc)
+                .expect("nested uppercase standard file must fail in source mode");
+            assert_eq!(diag.rule, RuleId::InvalidDocName);
+        }
+
+        // Management mode permits Chinese & mixed topic names, still rejects bad index names outside tasks/archive
+        assert!(
+            check_doc_filename(ScanMode::Management, "docs/使用指南.md", "使用指南.md").is_none()
+        );
+        assert!(
+            check_doc_filename(ScanMode::Management, "Constitution.md", "Constitution.md")
+                .is_none()
+        );
+        let mgmt_bad_idx = check_doc_filename(ScanMode::Management, "docs/readme.md", "readme.md")
+            .expect("management mode must still enforce README.md casing");
+        assert_eq!(mgmt_bad_idx.rule, RuleId::InvalidIndexName);
+        assert!(
+            check_doc_filename(ScanMode::Management, "tasks/001/index.md", "index.md").is_none()
+        );
+    }
 }
