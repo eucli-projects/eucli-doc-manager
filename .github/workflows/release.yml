@@ -57,7 +57,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.platform }}
+          shared-key: rust-${{ matrix.platform }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
