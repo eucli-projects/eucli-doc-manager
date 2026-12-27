@@ -2,19 +2,24 @@
 
 # 构建与测试
 
-本工具使用 Rust（edition 2021）构建，底层直接调用系统 `git` 命令，无额外本地 C 库依赖。
+本工具使用 Rust（edition 2021）构建，底层直接调用系统 `git` 命令，无额外本地 C 库依赖；仓库级测试与治理底座位于物理隔离的 [`.dev-tools/`](../.dev-tools/README.md)（纯标准库 Go、零第三方依赖），并通过 [`eucli-run.json`](../eucli-run.json) 统一挂载 Rust 与底座动作。
 
 ## 常用命令
 
 ```bash
+# 快速本机统一门禁（Go/Rust 静态检查、密钥扫描、文档体检、多栈基线、元自检与双栈单测）
+go -C .dev-tools run ./cmd/run-actions --root .. verify-fast
+
+# 完整验证：默认经 ci-route 路由至云端 CI（离线本机验收改跑 verify-all-local）
+go -C .dev-tools run ./cmd/run-actions --root .. verify-all
+go -C .dev-tools run ./cmd/run-actions --root .. verify-all-local
+
 # 编译发布版单二进制（Windows 位于 target/release/edm.exe，Linux 位于 target/release/edm）
 cargo build --release
 
-# 格式检查与静态检查
+# 单独运行 Rust 格式检查、严格 Clippy 与单元/端到端测试
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-
-# 运行全部单元测试与端到端集成测试
 cargo test
 
 # 用刚编出的 edm 对本仓库做只读自检

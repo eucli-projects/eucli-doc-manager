@@ -7,7 +7,8 @@ use serde::Serialize;
 use crate::error::{EdmError, Result};
 use crate::git;
 use crate::markdown::{
-    has_windows_drive_prefix, is_external_or_anchor_link, parse_markdown, ParsedAnchor,
+    has_windows_drive_prefix, is_external_or_anchor_link, parse_markdown, MarkdownLink,
+    ParsedAnchor,
 };
 use crate::model::ScanMode;
 use crate::rules::{
@@ -119,7 +120,7 @@ pub fn build_tree(opts: &TreeOptions) -> Result<TreeReport> {
     };
 
     let mut doc_lookup: HashMap<String, String> = HashMap::new();
-    let mut all_doc_keys: Vec<String> = Vec::new();
+    let mut all_doc_keys: Vec<String> = Vec::with_capacity(walk.markdown_files.len());
     for rel in &walk.markdown_files {
         let posix = to_posix_string(rel);
         doc_lookup.insert(posix.to_ascii_lowercase(), posix.clone());
@@ -139,82 +140,20 @@ pub fn build_tree(opts: &TreeOptions) -> Result<TreeReport> {
         })?;
         let parsed = parse_markdown(&content);
 
-        // Collect internal markdown link edges
         let doc_parent = rel_path.parent().unwrap_or(Path::new(""));
-        let mut seen_targets: HashSet<String> = HashSet::new();
-        for link in &parsed.links {
-            if link.is_image || is_external_or_anchor_link(&link.target) {
-                continue;
-            }
-            let raw_target = strip_fragment_and_query(&link.target);
-            if raw_target.is_empty() {
-                continue;
-            }
-            let decoded = decode_percent_spaces(&raw_target);
-            if decoded.starts_with('/')
-                || decoded.starts_with('\\')
-                || has_windows_drive_prefix(&decoded)
-            {
-                continue;
-            }
-            let normalized = normalize_relative(doc_parent, &decoded);
-            if normalized.escaped_root {
-                continue;
-            }
-            let resolved_fs = resolve_on_disk(&opts.root, doc_parent, &decoded);
-            if !resolved_fs.exists() {
-                continue;
-            }
-            let mut candidate = normalized.posix;
-            if resolved_fs.is_dir() {
-                if candidate.is_empty() {
-                    candidate = "README.md".to_string();
-                } else {
-                    candidate = format!("{candidate}/README.md");
-                }
-            }
-            if let Some(canonical_target) = doc_lookup.get(&candidate.to_ascii_lowercase()) {
-                if canonical_target != &doc_posix && seen_targets.insert(canonical_target.clone()) {
-                    graph
-                        .entry(doc_posix.clone())
-                        .or_default()
-                        .push(canonical_target.clone());
-                }
-            }
+        let edges = collect_internal_link_edges(
+            &opts.root,
+            &doc_posix,
+            doc_parent,
+            &parsed.links,
+            &doc_lookup,
+        );
+        if !edges.is_empty() {
+            graph.insert(doc_posix.clone(), edges);
         }
 
-        // Resolve anchor info when level >= 2 or JSON output is requested
-        let mut anchor_infos = Vec::new();
-        if opts.resolve_anchors {
-            for anchor in &parsed.anchors {
-                anchor_infos.push(evaluate_anchor(anchor, git_root.as_deref())?);
-            }
-        } else {
-            for anchor in &parsed.anchors {
-                match anchor {
-                    ParsedAnchor::Valid { line, path, commit } => {
-                        anchor_infos.push(TreeAnchorInfo {
-                            line: *line,
-                            target_file: path.clone(),
-                            anchored_commit: commit.clone(),
-                            latest_commit: None,
-                            state: AnchorState::Ok,
-                            detail: None,
-                        });
-                    }
-                    ParsedAnchor::Invalid { line, raw, reason } => {
-                        anchor_infos.push(TreeAnchorInfo {
-                            line: *line,
-                            target_file: raw.clone(),
-                            anchored_commit: String::new(),
-                            latest_commit: None,
-                            state: AnchorState::Error,
-                            detail: Some(reason.clone()),
-                        });
-                    }
-                }
-            }
-        }
+        let anchor_infos =
+            collect_doc_anchors(&parsed.anchors, opts.resolve_anchors, git_root.as_deref())?;
 
         metas.insert(
             doc_posix.clone(),
@@ -229,61 +168,8 @@ pub fn build_tree(opts: &TreeOptions) -> Result<TreeReport> {
         );
     }
 
-    // BFS reachability from root README.md
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    if has_exact_root_readme {
-        visited.insert("README.md".to_string());
-        queue.push_back("README.md".to_string());
-    }
-    while let Some(curr) = queue.pop_front() {
-        if let Some(neighbors) = graph.get(&curr) {
-            for next in neighbors {
-                if visited.insert(next.clone()) {
-                    queue.push_back(next.clone());
-                }
-            }
-        }
-    }
-
-    // Mark orphan flags & tally summary
-    let mut linked_count = 0usize;
-    let mut orphan_count = 0usize;
-    let mut total_anchors = 0usize;
-    let mut stale_count = 0usize;
-    let mut dirty_count = 0usize;
-    let mut anchor_error_count = 0usize;
-
-    for key in &all_doc_keys {
-        let is_reachable = visited.contains(key);
-        let is_exempt =
-            key.eq_ignore_ascii_case("CHANGELOG.md") || is_management_process_doc(mode, key);
-        let is_orphan = !is_reachable && !is_exempt;
-
-        if is_reachable {
-            linked_count += 1;
-        }
-        if is_orphan {
-            orphan_count += 1;
-        }
-
-        if let Some(meta) = metas.get_mut(key) {
-            meta.orphan = is_orphan;
-            for a in &meta.anchors {
-                total_anchors += 1;
-                match a.state {
-                    AnchorState::Ok => {}
-                    AnchorState::Stale => stale_count += 1,
-                    AnchorState::Dirty => dirty_count += 1,
-                    AnchorState::StaleAndDirty => {
-                        stale_count += 1;
-                        dirty_count += 1;
-                    }
-                    AnchorState::Error => anchor_error_count += 1,
-                }
-            }
-        }
-    }
+    let visited = compute_reachable_docs(has_exact_root_readme, &graph);
+    let summary = summarize_docs_and_mark_orphans(mode, &all_doc_keys, &visited, &mut metas);
 
     let view = if opts.by_links {
         TreeView::Links
@@ -308,18 +194,168 @@ pub fn build_tree(opts: &TreeOptions) -> Result<TreeReport> {
         mode,
         view,
         level: opts.level,
-        summary: TreeSummary {
-            docs: all_doc_keys.len(),
-            linked: linked_count,
-            orphans: orphan_count,
-            anchors: total_anchors,
-            stale: stale_count,
-            dirty: dirty_count,
-            anchor_errors: anchor_error_count,
-        },
+        summary,
         tree,
         orphans,
     })
+}
+
+fn collect_internal_link_edges(
+    root: &Path,
+    doc_posix: &str,
+    doc_parent: &Path,
+    links: &[MarkdownLink],
+    doc_lookup: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut edges = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+
+    for link in links {
+        if link.is_image || is_external_or_anchor_link(&link.target) {
+            continue;
+        }
+        let raw_target = strip_fragment_and_query(&link.target);
+        if raw_target.is_empty() {
+            continue;
+        }
+        let decoded = decode_percent_spaces(&raw_target);
+        if decoded.starts_with('/')
+            || decoded.starts_with('\\')
+            || has_windows_drive_prefix(&decoded)
+        {
+            continue;
+        }
+        let normalized = normalize_relative(doc_parent, &decoded);
+        if normalized.escaped_root {
+            continue;
+        }
+        let resolved_fs = resolve_on_disk(root, doc_parent, &decoded);
+        if !resolved_fs.exists() {
+            continue;
+        }
+        let candidate = if !resolved_fs.is_dir() {
+            normalized.posix
+        } else if normalized.posix.is_empty() {
+            "README.md".to_string()
+        } else {
+            format!("{}/README.md", normalized.posix)
+        };
+        if let Some(canonical_target) = doc_lookup.get(&candidate.to_ascii_lowercase()) {
+            if canonical_target != doc_posix && seen_targets.insert(canonical_target.clone()) {
+                edges.push(canonical_target.clone());
+            }
+        }
+    }
+
+    edges
+}
+
+fn collect_doc_anchors(
+    anchors: &[ParsedAnchor],
+    resolve_anchors: bool,
+    git_root: Option<&Path>,
+) -> Result<Vec<TreeAnchorInfo>> {
+    let mut anchor_infos = Vec::with_capacity(anchors.len());
+    if resolve_anchors {
+        for anchor in anchors {
+            anchor_infos.push(evaluate_anchor(anchor, git_root)?);
+        }
+        return Ok(anchor_infos);
+    }
+
+    for anchor in anchors {
+        anchor_infos.push(match anchor {
+            ParsedAnchor::Valid { line, path, commit } => TreeAnchorInfo {
+                line: *line,
+                target_file: path.clone(),
+                anchored_commit: commit.clone(),
+                latest_commit: None,
+                state: AnchorState::Ok,
+                detail: None,
+            },
+            ParsedAnchor::Invalid { line, raw, reason } => TreeAnchorInfo {
+                line: *line,
+                target_file: raw.clone(),
+                anchored_commit: String::new(),
+                latest_commit: None,
+                state: AnchorState::Error,
+                detail: Some(reason.clone()),
+            },
+        });
+    }
+    Ok(anchor_infos)
+}
+
+fn compute_reachable_docs(
+    has_exact_root_readme: bool,
+    graph: &HashMap<String, Vec<String>>,
+) -> HashSet<String> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    if has_exact_root_readme {
+        visited.insert("README.md".to_string());
+        queue.push_back("README.md".to_string());
+    }
+    while let Some(curr) = queue.pop_front() {
+        if let Some(neighbors) = graph.get(&curr) {
+            for next in neighbors {
+                if visited.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn summarize_docs_and_mark_orphans(
+    mode: ScanMode,
+    all_doc_keys: &[String],
+    visited: &HashSet<String>,
+    metas: &mut HashMap<String, DocMeta>,
+) -> TreeSummary {
+    let mut summary = TreeSummary {
+        docs: all_doc_keys.len(),
+        linked: 0,
+        orphans: 0,
+        anchors: 0,
+        stale: 0,
+        dirty: 0,
+        anchor_errors: 0,
+    };
+
+    for key in all_doc_keys {
+        let is_reachable = visited.contains(key);
+        let is_exempt =
+            key.eq_ignore_ascii_case("CHANGELOG.md") || is_management_process_doc(mode, key);
+        let is_orphan = !is_reachable && !is_exempt;
+
+        if is_reachable {
+            summary.linked += 1;
+        }
+        if is_orphan {
+            summary.orphans += 1;
+        }
+
+        if let Some(meta) = metas.get_mut(key) {
+            meta.orphan = is_orphan;
+            for a in &meta.anchors {
+                summary.anchors += 1;
+                match a.state {
+                    AnchorState::Ok => {}
+                    AnchorState::Stale => summary.stale += 1,
+                    AnchorState::Dirty => summary.dirty += 1,
+                    AnchorState::StaleAndDirty => {
+                        summary.stale += 1;
+                        summary.dirty += 1;
+                    }
+                    AnchorState::Error => summary.anchor_errors += 1,
+                }
+            }
+        }
+    }
+
+    summary
 }
 
 fn evaluate_anchor(anchor: &ParsedAnchor, git_root: Option<&Path>) -> Result<TreeAnchorInfo> {
