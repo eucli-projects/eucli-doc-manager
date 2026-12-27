@@ -5,7 +5,9 @@ use std::path::{Component, Path, PathBuf};
 use crate::anchor;
 use crate::error::{EdmError, Result};
 use crate::git;
-use crate::markdown::{has_windows_drive_prefix, is_external_or_anchor_link, parse_markdown};
+use crate::markdown::{
+    has_windows_drive_prefix, is_external_or_anchor_link, parse_markdown, MarkdownLink,
+};
 use crate::model::{CheckReport, Diagnostic, RuleId, ScanMode, Severity};
 use crate::walker::{to_posix_string, walk_workspace};
 
@@ -65,29 +67,11 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
 
     // 1. AI pollution check (source mode only)
     if mode == ScanMode::Source {
-        for polluted in &walk.ai_pollution_files {
-            let rel_str = to_posix_string(polluted);
-            diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                rule: RuleId::AiPollution,
-                file: rel_str.clone(),
-                line: None,
-                message: format!(
-                    "AI tool instruction file '{rel_str}' is forbidden in source repository"
-                ),
-                target: Some(rel_str),
-            });
-        }
+        collect_ai_pollution_diagnostics(&walk.ai_pollution_files, &mut diagnostics);
     }
 
     // Build lookup map of discovered markdown docs (lowercase posix -> canonical posix)
-    let mut doc_lookup: HashMap<String, String> = HashMap::new();
-    let mut all_doc_keys: Vec<String> = Vec::new();
-    for rel in &walk.markdown_files {
-        let posix = to_posix_string(rel);
-        doc_lookup.insert(posix.to_ascii_lowercase(), posix.clone());
-        all_doc_keys.push(posix);
-    }
+    let (doc_lookup, all_doc_keys) = index_markdown_docs(&walk.markdown_files);
 
     // 2. Check root README.md presence (exact uppercase filename)
     let has_exact_root_readme = all_doc_keys.iter().any(|p| p == "README.md");
@@ -102,134 +86,209 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
         });
     }
 
-    // Adjacency list for tree reachability (source doc posix -> linked doc posix)
+    // 3. Per-document checks & reachability graph construction
     let mut graph: HashMap<String, Vec<String>> = HashMap::new();
-
-    // 3. Per-document checks
+    let inspect_ctx = DocInspectContext {
+        root: &opts.root,
+        mode,
+        git_root: git_root.as_deref(),
+        doc_lookup: &doc_lookup,
+    };
     for rel_path in &walk.markdown_files {
-        let doc_posix = to_posix_string(rel_path);
-        let full_path = opts.root.join(rel_path);
-
-        // Filename discipline check (index naming in both modes; kebab-case topic naming in source mode)
-        if let Some(fname) = rel_path.file_name().map(|s| s.to_string_lossy()) {
-            if let Some(diag) = check_doc_filename(mode, &doc_posix, &fname) {
-                diagnostics.push(diag);
-            }
-        }
-
-        let content = fs::read_to_string(&full_path).map_err(|source| EdmError::Io {
-            path: full_path.clone(),
-            source,
-        })?;
-        let parsed = parse_markdown(&content);
-
-        // 3a. Anchor checks
-        checked_anchors += anchor::check_doc_anchors(
-            &doc_posix,
-            &parsed.anchors,
-            git_root.as_deref(),
-            &mut diagnostics,
-        )?;
-
-        // 3b. Link & boundary checks
-        let doc_parent = rel_path.parent().unwrap_or(Path::new(""));
-        for link in &parsed.links {
-            if is_external_or_anchor_link(&link.target) {
-                continue;
-            }
-
-            let raw_target = strip_fragment_and_query(&link.target);
-            if raw_target.is_empty() {
-                continue;
-            }
-            let decoded = decode_percent_spaces(&raw_target);
-
-            // Absolute path / deprecated path checks
-            if decoded.starts_with('/')
-                || decoded.starts_with('\\')
-                || has_windows_drive_prefix(&decoded)
-            {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Error,
-                    rule: RuleId::InvalidPath,
-                    file: doc_posix.clone(),
-                    line: Some(link.line),
-                    message: format!("link must use a relative path, not '{decoded}'"),
-                    target: Some(link.target.clone()),
-                });
-                continue;
-            }
-
-            if contains_segment_ci(&decoded, ".dev-management") {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Error,
-                    rule: RuleId::InvalidPath,
-                    file: doc_posix.clone(),
-                    line: Some(link.line),
-                    message: "link references deprecated directory '.dev-management'".to_string(),
-                    target: Some(link.target.clone()),
-                });
-                continue;
-            }
-
-            // Normalize relative path against scan root
-            let normalized = normalize_relative(doc_parent, &decoded);
-
-            // Source mode boundary rules
-            if mode == ScanMode::Source
-                && (normalized.escaped_root || contains_segment_ci(&decoded, "management"))
-            {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Error,
-                    rule: RuleId::BoundaryViolation,
-                    file: doc_posix.clone(),
-                    line: Some(link.line),
-                    message: format!(
-                        "source repository link must not escape repo or reference 'management': '{decoded}'"
-                    ),
-                    target: Some(link.target.clone()),
-                });
-                continue;
-            }
-
-            // Existence check on disk
-            let resolved_fs_path = resolve_on_disk(&opts.root, doc_parent, &decoded);
-            if !resolved_fs_path.exists() {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Error,
-                    rule: RuleId::DeadLink,
-                    file: doc_posix.clone(),
-                    line: Some(link.line),
-                    message: format!("broken link target does not exist: '{decoded}'"),
-                    target: Some(link.target.clone()),
-                });
-                continue;
-            }
-
-            // Record edge in doc reachability graph (only for targets inside scan root)
-            if !normalized.escaped_root && !link.is_image {
-                let mut candidate_posix = normalized.posix.clone();
-                if resolved_fs_path.is_dir() {
-                    if candidate_posix.is_empty() {
-                        candidate_posix = "README.md".to_string();
-                    } else {
-                        candidate_posix = format!("{candidate_posix}/README.md");
-                    }
-                }
-                if let Some(canonical_target) =
-                    doc_lookup.get(&candidate_posix.to_ascii_lowercase())
-                {
-                    graph
-                        .entry(doc_posix.clone())
-                        .or_default()
-                        .push(canonical_target.clone());
-                }
-            }
-        }
+        checked_anchors +=
+            inspect_markdown_doc(&inspect_ctx, rel_path, &mut graph, &mut diagnostics)?;
     }
 
     // 4. Shortest-hop BFS from root README.md for orphan & max-depth checks
     let effective_max_depth = resolve_max_depth(mode, opts.max_depth);
+    let distances = compute_doc_distances(has_exact_root_readme, &graph);
+    collect_reachability_diagnostics(
+        mode,
+        has_exact_root_readme,
+        effective_max_depth,
+        &all_doc_keys,
+        &distances,
+        &mut diagnostics,
+    );
+
+    let root_display = opts.root.display().to_string();
+    Ok(CheckReport::new(
+        root_display,
+        mode,
+        opts.strict,
+        effective_max_depth,
+        all_doc_keys.len(),
+        checked_anchors,
+        diagnostics,
+    ))
+}
+
+struct DocInspectContext<'a> {
+    root: &'a Path,
+    mode: ScanMode,
+    git_root: Option<&'a Path>,
+    doc_lookup: &'a HashMap<String, String>,
+}
+
+fn collect_ai_pollution_diagnostics(polluted_files: &[PathBuf], diagnostics: &mut Vec<Diagnostic>) {
+    for polluted in polluted_files {
+        let rel_str = to_posix_string(polluted);
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            rule: RuleId::AiPollution,
+            file: rel_str.clone(),
+            line: None,
+            message: format!(
+                "AI tool instruction file '{rel_str}' is forbidden in source repository"
+            ),
+            target: Some(rel_str),
+        });
+    }
+}
+
+fn index_markdown_docs(markdown_files: &[PathBuf]) -> (HashMap<String, String>, Vec<String>) {
+    let mut doc_lookup: HashMap<String, String> = HashMap::new();
+    let mut all_doc_keys: Vec<String> = Vec::with_capacity(markdown_files.len());
+    for rel in markdown_files {
+        let posix = to_posix_string(rel);
+        doc_lookup.insert(posix.to_ascii_lowercase(), posix.clone());
+        all_doc_keys.push(posix);
+    }
+    (doc_lookup, all_doc_keys)
+}
+
+fn inspect_markdown_doc(
+    ctx: &DocInspectContext<'_>,
+    rel_path: &Path,
+    graph: &mut HashMap<String, Vec<String>>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<usize> {
+    let doc_posix = to_posix_string(rel_path);
+    let full_path = ctx.root.join(rel_path);
+
+    if let Some(fname) = rel_path.file_name().map(|s| s.to_string_lossy()) {
+        if let Some(diag) = check_doc_filename(ctx.mode, &doc_posix, &fname) {
+            diagnostics.push(diag);
+        }
+    }
+
+    let content = fs::read_to_string(&full_path).map_err(|source| EdmError::Io {
+        path: full_path.clone(),
+        source,
+    })?;
+    let parsed = parse_markdown(&content);
+
+    let checked_anchors =
+        anchor::check_doc_anchors(&doc_posix, &parsed.anchors, ctx.git_root, diagnostics)?;
+
+    let doc_parent = rel_path.parent().unwrap_or(Path::new(""));
+    for link in &parsed.links {
+        if let Some(target_doc) =
+            check_markdown_link(ctx, &doc_posix, doc_parent, link, diagnostics)
+        {
+            graph.entry(doc_posix.clone()).or_default().push(target_doc);
+        }
+    }
+
+    Ok(checked_anchors)
+}
+
+fn check_markdown_link(
+    ctx: &DocInspectContext<'_>,
+    doc_posix: &str,
+    doc_parent: &Path,
+    link: &MarkdownLink,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<String> {
+    if is_external_or_anchor_link(&link.target) {
+        return None;
+    }
+
+    let raw_target = strip_fragment_and_query(&link.target);
+    if raw_target.is_empty() {
+        return None;
+    }
+    let decoded = decode_percent_spaces(&raw_target);
+
+    if decoded.starts_with('/') || decoded.starts_with('\\') || has_windows_drive_prefix(&decoded) {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            rule: RuleId::InvalidPath,
+            file: doc_posix.to_string(),
+            line: Some(link.line),
+            message: format!("link must use a relative path, not '{decoded}'"),
+            target: Some(link.target.clone()),
+        });
+        return None;
+    }
+
+    if contains_segment_ci(&decoded, ".dev-management") {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            rule: RuleId::InvalidPath,
+            file: doc_posix.to_string(),
+            line: Some(link.line),
+            message: "link references deprecated directory '.dev-management'".to_string(),
+            target: Some(link.target.clone()),
+        });
+        return None;
+    }
+
+    let normalized = normalize_relative(doc_parent, &decoded);
+    if ctx.mode == ScanMode::Source
+        && (normalized.escaped_root || contains_segment_ci(&decoded, "management"))
+    {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            rule: RuleId::BoundaryViolation,
+            file: doc_posix.to_string(),
+            line: Some(link.line),
+            message: format!(
+                "source repository link must not escape repo or reference 'management': '{decoded}'"
+            ),
+            target: Some(link.target.clone()),
+        });
+        return None;
+    }
+
+    let resolved_fs_path = resolve_on_disk(ctx.root, doc_parent, &decoded);
+    if !resolved_fs_path.exists() {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            rule: RuleId::DeadLink,
+            file: doc_posix.to_string(),
+            line: Some(link.line),
+            message: format!("broken link target does not exist: '{decoded}'"),
+            target: Some(link.target.clone()),
+        });
+        return None;
+    }
+
+    if normalized.escaped_root || link.is_image {
+        return None;
+    }
+
+    let candidate_posix = resolve_doc_candidate(normalized.posix, resolved_fs_path.is_dir());
+    ctx.doc_lookup
+        .get(&candidate_posix.to_ascii_lowercase())
+        .cloned()
+}
+
+fn resolve_doc_candidate(posix: String, is_dir: bool) -> String {
+    if !is_dir {
+        return posix;
+    }
+    if posix.is_empty() {
+        "README.md".to_string()
+    } else {
+        format!("{posix}/README.md")
+    }
+}
+
+fn compute_doc_distances(
+    has_exact_root_readme: bool,
+    graph: &HashMap<String, Vec<String>>,
+) -> HashMap<String, usize> {
     let mut distances: HashMap<String, usize> = HashMap::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     if has_exact_root_readme {
@@ -248,14 +307,22 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
             }
         }
     }
+    distances
+}
 
-    for doc_posix in &all_doc_keys {
-        // Exempt standard root CHANGELOG.md from reachability & depth rules.
-        if doc_posix.eq_ignore_ascii_case("CHANGELOG.md") {
-            continue;
-        }
-        // In management mode, tasks/ and archive/ are process/historical areas, not part of active guidance tree.
-        if is_management_process_doc(mode, doc_posix) {
+fn collect_reachability_diagnostics(
+    mode: ScanMode,
+    has_exact_root_readme: bool,
+    effective_max_depth: Option<usize>,
+    all_doc_keys: &[String],
+    distances: &HashMap<String, usize>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for doc_posix in all_doc_keys {
+        // Exempt standard root CHANGELOG.md and management process areas.
+        if doc_posix.eq_ignore_ascii_case("CHANGELOG.md")
+            || is_management_process_doc(mode, doc_posix)
+        {
             continue;
         }
 
@@ -284,7 +351,7 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
                 }
             }
             None => {
-                // If root README.md was missing because it was misnamed readme.md / index.md, avoid duplicate orphan noise.
+                // Avoid duplicate orphan noise when root README.md was misnamed readme.md / index.md.
                 if !has_exact_root_readme
                     && (doc_posix.eq_ignore_ascii_case("readme.md")
                         || doc_posix.eq_ignore_ascii_case("index.md"))
@@ -304,17 +371,6 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport> {
             }
         }
     }
-
-    let root_display = opts.root.display().to_string();
-    Ok(CheckReport::new(
-        root_display,
-        mode,
-        opts.strict,
-        effective_max_depth,
-        all_doc_keys.len(),
-        checked_anchors,
-        diagnostics,
-    ))
 }
 
 pub(crate) fn is_valid_kebab_case_md(file_name: &str) -> bool {
